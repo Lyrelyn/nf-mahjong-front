@@ -71,6 +71,8 @@ export interface WsSnapshotPayload {
     maDetail: { tile: number; seat: number; delta: number }[]
   } | null
   viewer: { kind: 'player' | 'spectator'; seat: number | null }
+  /** 当前待决动作剩余秒数（出牌超时兜底 / 鸣牌窗口关闭）；无待决时为 null。 */
+  turnSecondsLeft?: number | null
   /**
    * 局间等待：结算后服务端挂起，全员 ready 才开下一局（60 秒兜底）。
    * `seq` 已改成房间级，这类"没有动作的广播"才不会被客户端的 `seq <= last` 丢掉。
@@ -196,6 +198,8 @@ export function wsSnapshotToNanfeng(
       ? null
       : { seat: payload.lastDiscard.seat, tile: payload.lastDiscard.tile as Tile },
     pending: pendingOf(payload, humanSeat),
+    // 服务端下发的"待决动作剩余秒数"：前端拿到后本地每秒递减，不用服务端每秒推帧。
+    turnSecondsLeft: payload.turnSecondsLeft ?? null,
     outcome: payload.lastSettle === null ? null : outcomeOf(payload.lastSettle),
     settle: payload.lastSettle === null ? null : (payload.lastSettle as SettleSnapshot),
     ma: maOf(payload, humanSeat),

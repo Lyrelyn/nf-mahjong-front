@@ -69,7 +69,28 @@ function onSelectTile(index: number) {
   selected.value = index
 }
 
-const view = computed(() => projectToTable(snap.value, selected.value))
+/**
+ * 出牌 / 鸣牌倒计时。
+ *
+ * 快照里只有"那一帧还剩几秒"（`turnSecondsLeft`），服务端不会每秒推帧 —— 所以在本地按秒递减：
+ * 每收到一帧重新以服务端为准（`turnBase.at = 收到时刻`），中间靠一个 250ms 的钟自己数。
+ * 这样两边不会越走越偏：慢了就追上来，快了下一次快照也会校正。
+ */
+const turnClock = ref(Date.now())
+const turnBase = ref({ at: Date.now(), left: 0 })
+watch(() => snap.value.turnSecondsLeft, (left) => {
+  turnBase.value = { at: Date.now(), left: typeof left === 'number' ? left : 0 }
+}, { immediate: true })
+const turnSeconds = computed(() => {
+  const { at, left } = turnBase.value
+  if (left <= 0) return 0
+  return Math.max(0, Math.ceil(left - (turnClock.value - at) / 1000))
+})
+let turnClockTimer: ReturnType<typeof setInterval> | null = null
+onMounted(() => { turnClockTimer = setInterval(() => { turnClock.value = Date.now() }, 250) })
+onBeforeUnmount(() => { if (turnClockTimer !== null) clearInterval(turnClockTimer); turnClockTimer = null })
+
+const view = computed(() => ({ ...projectToTable(snap.value, selected.value), turnSeconds: turnSeconds.value }))
 
 // 轮次/窗口一变，之前点起来的那张就不该还立着。
 watch(() => `${snap.value.pending?.kind ?? ''}@${snap.value.pending?.seat ?? -1}:${snap.value.turn}`, () => {

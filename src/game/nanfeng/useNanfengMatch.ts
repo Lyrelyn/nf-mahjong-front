@@ -123,6 +123,15 @@ export interface NanfengSnapshot {
     waitingSeats: number[]
     readySeats: number[]
   } | null
+  /**
+   * 当前待决动作还剩几秒（服务端给的整数，画倒计时用）；没有待决动作 / 单机为 null。
+   *
+   * - 轮到自己出牌：距**超时兜底**（服务端代打一张）还差几秒；
+   * - 鸣牌窗口：距窗口关闭（按「过」）还差几秒。
+   *
+   * 前端收到后本地按秒递减（`NanfengTable` 的 tick），不必每秒推快照。
+   */
+  turnSecondsLeft?: number | null
   seats: SeatSnapshot[]
   /**
    * **屏幕下方那一家**（视角座位）的手牌。在桌上时就是你自己；

@@ -193,6 +193,7 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
           const frame = JSON.parse(event.data) as {
             kind?: string
             capacity?: number
+            creatorSeat?: number | null
             slots?: (Omit<WsSeat, 'seat'> | null)[]
           }
           if (frame.kind === 'state_snapshot' && Array.isArray(frame.slots)) {
@@ -200,6 +201,8 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
               .filter((slot): slot is Omit<WsSeat, 'seat'> => slot !== null && slot !== undefined)
               .map((slot) => ({ ...slot, seat: slot.slot }))
             if (typeof frame.capacity === 'number' && frame.capacity > 0) capacity.value = frame.capacity
+            // 房主转让要**实时**：服务端把 creatorSeat 一起放进快照时这里立刻生效（见 refreshRoom 注释）。
+            if (frame.creatorSeat !== undefined) isHost.value = frame.creatorSeat === mySeat.value
           }
         } catch { /* 坏包忽略 */ }
       }
@@ -231,8 +234,16 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
   async function refreshRoom(): Promise<void> {
     const info = await fetch(url(`/api/rooms/${encodeURIComponent(roomId.value)}`), { credentials: 'include' })
     if (!info.ok) return
-    const data = await info.json() as { capacity?: number; slots?: (Omit<WsSeat, 'seat'> | null)[] }
+    const data = await info.json() as {
+      capacity?: number
+      slots?: (Omit<WsSeat, 'seat'> | null)[]
+      creatorSeat?: number | null
+    }
     if (typeof data.capacity === 'number' && data.capacity > 0) capacity.value = data.capacity
+    // 房主身份由服务端说了算：**房主退出时服务端会把 creatorSeat 转给下一个在座的人**
+    // （`nanfeng_room.py:316-318`）。以前 `isHost` 只在建房那一刻写成 true、之后再也不变，
+    // 于是新房主没有「开始」权限，房间就这么废了。
+    if (data.creatorSeat !== undefined) isHost.value = data.creatorSeat === mySeat.value
     // 后端同时给 `seats[].seat` 与 `slots[].slot`；面板按 `seat` 找座位，所以这里补齐两个键。
     seats.value = (data.slots ?? [])
       .filter((slot): slot is Omit<WsSeat, 'seat'> => slot !== null)
