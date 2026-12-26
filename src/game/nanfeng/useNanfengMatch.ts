@@ -104,6 +104,25 @@ export interface NanfengSnapshot {
   turn: number
   status: MatchStatus
   scores: number[]
+  /**
+   * 本局**杠分**（即时入账，连庄/荒庄都保留）。
+   *
+   * 结算的 `settle.deltas` 只算胡牌，所以有杠的局"加减对不上账" —— 必须单列出来。
+   */
+  roundGangScore?: number[]
+  /** 整场（若干局）已经打完：结算面板要显示「再来一场」，而不是「下一局」。 */
+  matchFinished?: boolean
+  /**
+   * 局间等待（服务端权威）：结算后挂起，**所有真人 ready 才开下一局**，60 秒兜底。
+   * `null` / 缺省表示不在局间（单机没有这个概念）。
+   */
+  interlude?: {
+    pending: boolean
+    secondsLeft: number
+    /** 还没 ready 的座位（只含真人）——面板上写"等待 X"用。 */
+    waitingSeats: number[]
+    readySeats: number[]
+  } | null
   seats: SeatSnapshot[]
   /**
    * **屏幕下方那一家**（视角座位）的手牌。在桌上时就是你自己；
@@ -152,6 +171,13 @@ export interface NanfengMatchApi {
   start: () => void
   /** 本局结束后进入下一局（不掷骰：定庄按 R-02 轮庄）。 */
   nextRound: () => void
+  /**
+   * 下一局**由对端自动开始**（服务端权威模式下成立：一局结算完它自己开下一局）。
+   *
+   * 为真时牌桌不该给「下一局」按钮 —— 点了也会被服务端以 `ALREADY_STARTED` 拒掉，
+   * 而且"点了没反应/退回大厅"比没有按钮更让人困惑。
+   */
+  autoNextRound?: boolean
   /** 打出一张手牌（牌码）。 */
   discard: (tile: Tile) => void
   /** 提交一条显式动作（胡/碰/杠/过）。 */
@@ -327,6 +353,7 @@ export function useNanfengMatch(options: UseNanfengOptions = {}): NanfengMatchAp
       turn: state.turn,
       status: match.status,
       scores: [...state.scores],
+      roundGangScore: [...state.roundGangScore],
       seats: state.hands.map((hand) => ({ count: handTileCount(hand), melds: hand.melds })),
       own: own === undefined
         ? { tiles: [], drawn: null, melds: [] }
@@ -690,6 +717,7 @@ export function createEmptyNanfengSnapshot(
     turn: 0,
     status: 'playing',
     scores: new Array(seatCount).fill(0),
+    roundGangScore: new Array(seatCount).fill(0),
     seats: Array.from({ length: seatCount }, () => ({ count: 0, melds: [] })),
     own: { tiles: [], drawn: null, melds: [] },
     discards: Array.from({ length: seatCount }, () => []),

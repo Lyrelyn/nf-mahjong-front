@@ -132,11 +132,16 @@ function onGangFromDiscard() { game.submit('MING_GANG') }
 function onPass() { game.submit('PASS') }
 
 const outcomeTitle = computed(() => {
-  if (snap.value.outcome?.kind === 'HUANG_ZHUANG') return '荒庄（庄家赔每家 1 分）'
-  const winners = snap.value.outcome?.kind === 'HU' ? snap.value.outcome.winners : []
+  const outcome = snap.value.outcome
+  if (outcome?.kind === 'HUANG_ZHUANG') return '荒庄（庄家赔每家 1 分）'
+  const winners = outcome?.kind === 'HU' ? outcome.winners : []
   if (winners.length === 0) return '本局结束'
   const names = winners.map((winner) => nameOf(winner.seat))
-  return `${names.join('、')} 胡牌`
+  // 自摸 / 点炮要分开说：一炮多响里只要有一家是点炮，就按点炮写，并把放炮的人也点出来。
+  const allZimo = winners.every((winner) => winner.zimo)
+  const loser = outcome?.kind === 'HU' ? outcome.loserSeat : null
+  const who = `${names.join('、')} ${allZimo ? '自摸' : '胡牌'}`
+  return !allZimo && loser !== null ? `${who} · ${nameOf(loser)} 点炮` : who
 })
 
 /** 座位显示名：5 人换座之后名字才是稳定身份（"本家/下家"会随换座变）。 */
@@ -162,6 +167,37 @@ function signed(value: number): string {
 
 /** 码牌局中不公开，`tiles === null` 表示还没到结算。 */
 const maRevealed = computed(() => snap.value.ma.tiles !== null)
+
+/**
+ * 本局杠分（开杠即入账、荒庄也保留）。
+ *
+ * 结算里的 `settle.deltas` **只算胡牌**，有杠的局光看分差会对不上账 —— 所以单独列出来。
+ */
+const gangLines = computed(() =>
+  (snap.value.roundGangScore ?? [])
+    .map((score, seat) => ({ seat, score }))
+    .filter((item) => item.score !== 0))
+
+/**
+ * 局间「继续」：点一次就发 ready，之后按钮置灰等开局。
+ *
+ * 服务端 60 秒兜底会自己开，所以点了没反应也不会卡死；`secondsLeft` 由快照带下来，
+ * 直接当倒计时用（服务端每次广播都会刷）。
+ */
+const continueSent = ref(false)
+const continueLabel = computed(() => {
+  if (snap.value.matchFinished) return '再来一场'
+  const wait = snap.value.interlude
+  if (wait?.pending !== true) return '下一局'
+  return continueSent.value ? `已准备（${wait.secondsLeft} 秒）` : `继续（${wait.secondsLeft} 秒）`
+})
+function onContinue(): void {
+  if (continueSent.value) return
+  continueSent.value = true
+  game.nextRound()
+}
+watch(() => snap.value.status, (status) => { if (status !== 'round-over') continueSent.value = false })
+
 
 /** 买码席可以收起（有些人嫌它挡牌桌右上角）；收起后留一个小「码」按钮点回来。 */
 const maHidden = ref(false)
@@ -270,6 +306,13 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
           </span>
         </li>
       </ul>
+      <!-- 杠分单列：`deltas` 只算胡牌，有杠的局不加这一段就对不上账（直杠 2 / 补杠 1 / 暗杠 2） -->
+      <ul v-if="gangLines.length" class="nf-detail nf-gang">
+        <li v-for="item in gangLines" :key="`gang-${item.seat}`">
+          <span>{{ nameOf(item.seat) }} · 本局杠分</span>
+          <span>{{ signed(item.score) }}</span>
+        </li>
+      </ul>
       <div class="nf-deltas">
         <span v-for="(delta, seat) in snap.settle?.deltas ?? []" :key="seat">
           {{ nameOf(seat) }}：{{ signed(delta) }}
@@ -285,8 +328,13 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
         </li>
       </ul>
       <p class="nf-note">牌墙剩余 {{ snap.wallCount }} 张 · 本局最后一打：{{ snap.lastDiscard ? tileText(snap.lastDiscard.tile) : '—' }}</p>
+      <p v-if="gangLines.length" class="nf-note">总账 = 胡牌分差 + 上列杠分（杠分开杠即入账，荒庄也保留）</p>
       <div class="nf-settle-actions">
-        <button class="nf-next" @click="game.nextRound()">下一局</button>
+        <!-- 标签分两种：整场打完是「再来一场」（重新开局），局间是「下一局」。
+             服务端目前结算完会自己开下一局（`_begin_round`），所以这个按钮要么来不及点、
+             要么点在被服务端忽略的 ready 上 —— 一旦后端改成"全员 ready 才开下一局"，
+             这里不用再动。 -->
+        <button class="nf-next" :disabled="continueSent" @click="onContinue">{{ continueLabel }}</button>
         <button class="nf-back" @click="emit('returnLobby')">返回大厅</button>
       </div>
     </section>
@@ -319,6 +367,10 @@ onBeforeUnmount(() => document.removeEventListener('fullscreenchange', syncFulls
 .nf-settle h3 { margin: 0 0 10px; font-size: 16px; color: #ffe6ad; }
 .nf-detail { margin: 0; padding-left: 18px; font-size: 13px; }
 .nf-detail li { display: flex; justify-content: space-between; gap: 16px; }
+/* 杠分：用金色跟胡牌分差区分开（同一个面板里两组数不能看起来像一回事）。 */
+.nf-gang { margin-top: 8px; color: #e3b948; }
+.nf-gang span:last-child { font-weight: 700; }
+.nf-next-hint { font-size: 12px; color: #9fc0b3; align-self: center; }
 .nf-deltas { display: flex; flex-wrap: wrap; gap: 14px; margin: 12px 0; font-size: 14px; }
 .nf-note { margin: 0 0 10px; font-size: 12px; color: #9fc0b3; }
 .nf-next {

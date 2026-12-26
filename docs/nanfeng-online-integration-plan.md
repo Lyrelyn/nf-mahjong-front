@@ -297,6 +297,34 @@ export interface NanfengMatchApi {
 > - `capacity=5` 时轮空买码位也可以是 AI（"1 真人 + 3 AI + 1 AI 买码"），买码与换座照旧。
 > - 房间结束后真人加入会顶掉一个 AI 位（不会 `ROOM_FULL`）。
 
+> **2026-11 后端补充：局间等待（结算后不再自动开下一局）**
+>
+> - 一局结算后房间**挂起**，不会自动开下一局；只换座 + 广播。
+> - 客户端要在结算面板上给一个「继续」按钮，调 `POST /api/rooms/{id}/ready`
+>   （body `{seat, rejoinCode}`，可带 `ready: true`）。**局间也接受**，返回
+>   `{ready, roundStarted, interlude}`；`roundStarted=true` 表示这一票凑齐了。
+> - 快照里的 `interlude`（不在等待时 `null`）：
+>   `{pending, dealer, readySlots, waitingSlots, timeoutSeconds, secondsLeft}` ——
+>   `waitingSlots` 只含真人（AI 恒 ready），`secondsLeft` 可直接画倒计时。
+> - **60 秒**没人点就自动开下一局（后端兜底），所以按钮可以不阻塞、只做提示。
+> - 注意：`seq` 现在是**房间级**序号（每次广播 +1，不再等于动作数）。去重仍按
+>   「`seq <= lastAppliedSeq` 就丢」，但**不能**再用它推断"有没有出过牌"——那是 `actionSeq`。
+
+> **2026-11 后端补充：大厅实时快照**
+>
+> `join` / `leave` / WS 连接 / WS 断线 / `/ready` 之后都会推一帧 `state_snapshot`，
+> 大厅阶段（`phase=LOBBY`）的快照里也带 `slots`（`nickname/ready/connected/isAi`）。
+> 座位表直接吃快照即可，**不用**靠轮询或反复点「准备」刷新。
+> 断线 → `connected=false`（座位还在）；离开 → 该位变 `null`。
+
+> **2026-11 后端补充：在线真人不超时代打**
+>
+> - 轮到**在线真人**出牌时，服务端不再在 20s 后替他出牌 —— 回合会一直等他，
+>   直到他本人出牌 / WS 断线 / 主动离开。
+> - 断线（`connected=false`）或对局中离开的座位仍然自动代打，对局不会卡住。
+> - 鸣牌窗口（碰/杠/胡/过）到点未响应仍按 `PASS` 处理（这个没变）。
+> - 客户端如果要显示"轮到你了"的计时，请把它当成纯提示，不要依赖服务端 20s 后落子。
+
 ### 10.5 快照字段（`snapshot_for` + `project_view`，全部已抄）
 
 房间层：

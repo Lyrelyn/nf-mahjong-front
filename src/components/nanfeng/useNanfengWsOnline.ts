@@ -182,6 +182,27 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
     socket = ws
     ws.onmessage = (event) => {
       wsGame?.receive(event.data)
+      // 大厅阶段也要**实时**：座位 / 准备 / 连接状态直接从 WS 快照刷。
+      //
+      // 以前只在"自己点了按钮"之后用 REST 拉一次（`refreshRoom`），所以别人准备、
+      // 别人进房、有人掉线，房主这边都看不见 —— 表现就是"房主要不停点准备才知道别人状态"。
+      // 服务端每次 ready / 进房 / 离开都会 broadcast_snapshots，大厅快照是 `phase: 'LOBBY'`
+      // 的空牌局 + **真实 `slots`**，座位表从它取就够。
+      if (typeof event.data === 'string') {
+        try {
+          const frame = JSON.parse(event.data) as {
+            kind?: string
+            capacity?: number
+            slots?: (Omit<WsSeat, 'seat'> | null)[]
+          }
+          if (frame.kind === 'state_snapshot' && Array.isArray(frame.slots)) {
+            seats.value = frame.slots
+              .filter((slot): slot is Omit<WsSeat, 'seat'> => slot !== null && slot !== undefined)
+              .map((slot) => ({ ...slot, seat: slot.slot }))
+            if (typeof frame.capacity === 'number' && frame.capacity > 0) capacity.value = frame.capacity
+          }
+        } catch { /* 坏包忽略 */ }
+      }
       // 大厅阶段服务端给的是 `phase: 'LOBBY'` 的空快照；一旦变成真牌局就切进牌桌。
       // 只有"真牌局、且还没结算"的快照才进桌。
       //
@@ -231,7 +252,8 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
       playSound: options.playSound,
     })
     wsGame = created
-    // 「下一局」在服务端权威下不是本地动作：点它 = 自己准备，凑齐后房主自动开局。
+    // 「下一局」在服务端权威下不是本地动作：整场打完才需要真的再开一场，局间由服务端自动开。
+    created.api.autoNextRound = true
     created.api.nextRound = () => { void readyForNextRound() }
     connect()
   }
@@ -370,20 +392,19 @@ export function useNanfengWsOnline(options: NanfengWsOnlineOptions): NanfengWsOn
   }
 
   /**
-   * 「下一局」= 自己准备；全房都准备好了，由房主自动开局。
+   * 「下一局 / 再来一场」。
    *
-   * 服务端没有"回合自动继续"：每一局都要再走一次 `POST /start`（只有建房者能调），
-   * 所以这里把它做成"点下一局就是准备，凑齐了房主自动开"。
+   * 现状（后端会自己开下一局，见 `nanfeng_room.py:835-848`）：局间这个 `ready` 目前没人看，
+   * 但已经发出去 —— 后端一旦改成"全员 ready 才 `_begin_round`"，这里立刻就是对的。
+   * 整场打完（`matchFinished`）才需要真的 `/start`：那时房间 status 是 `finished`，允许重开。
    */
   async function readyForNextRound(): Promise<void> {
-    if (roomId.value === '') return
-    game.value = null          // 先把结算面板收掉，等新快照再进桌
-    status.value = 'lobby'
+    if (roomId.value === '' || wsGame === null) return
+    if (wsGame.api.snapshot.value.matchFinished === true) {
+      await startMatch()
+      return
+    }
     await setReady(true)
-    if (!isHost.value) return
-    const humans = seats.value.filter((seat) => seat.isAi !== true)
-    if (humans.length === 0 || humans.some((seat) => !seat.ready)) return
-    await startMatch()
   }
 
   async function startMatch(): Promise<void> {

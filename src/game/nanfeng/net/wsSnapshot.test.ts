@@ -112,4 +112,50 @@ describe('wsSnapshotToNanfeng', () => {
     expect(snap.ma.delta).toBe(3)
     expect(snap.ma.score).toBe(3)
   })
+
+  /**
+   * 后端只给账目（`deltas` + `detail`），不给 `RoundOutcome`；而结算标题/面板全靠 `outcome`。
+   * 推不出来就是"看不出谁胡了"（实测反馈），所以这三条要钉住。
+   */
+  it('从账目推出"谁胡了"：自摸 / 点炮带放炮者 / 荒庄', () => {
+    const line = (seat: number, zimo: boolean) => ({
+      seat, zimo, tags: [], gangShang: false, fan: 1, unit: 1, income: zimo ? 3 : 1,
+    })
+
+    const zimo = wsSnapshotToNanfeng(payloadOf({
+      lastSettle: { deltas: [-1, 3, -1, -1], detail: [line(1, true)], maDelta: 0, maDetail: [] },
+    }))
+    expect(zimo.outcome).toEqual({ kind: 'HU', winners: [{ seat: 1, zimo: true }], loserSeat: null })
+
+    // 点炮：只有放炮者（座位 0）扣分，另外两家是 0 → 放炮者能唯一定位
+    const ron = wsSnapshotToNanfeng(payloadOf({
+      lastSettle: { deltas: [-2, 2, 0, 0], detail: [line(1, false)], maDelta: 0, maDetail: [] },
+    }))
+    expect(ron.outcome).toEqual({ kind: 'HU', winners: [{ seat: 1, zimo: false }], loserSeat: 0 })
+
+    // 荒庄：引擎把 detail 置空
+    const huang = wsSnapshotToNanfeng(payloadOf({
+      lastSettle: { deltas: [-3, 1, 1, 1], detail: [], maDelta: 0, maDetail: [] },
+    }))
+    expect(huang.outcome).toEqual({ kind: 'HUANG_ZHUANG' })
+  })
+
+  it('一炮多响：两家都是赢家，放炮者只扣一次分也仍能定位', () => {
+    const line = (seat: number) => ({
+      seat, zimo: false, tags: [], gangShang: false, fan: 4, unit: 4, income: 4,
+    })
+    const snap = wsSnapshotToNanfeng(payloadOf({
+      lastSettle: {
+        deltas: [-8, 4, 4, 0],
+        detail: [line(1), line(2)],
+        maDelta: 0,
+        maDetail: [],
+      },
+    }))
+    expect(snap.outcome).toMatchObject({
+      kind: 'HU',
+      winners: [{ seat: 1, zimo: false }, { seat: 2, zimo: false }],
+      loserSeat: 0,
+    })
+  })
 })

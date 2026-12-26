@@ -19,6 +19,8 @@ import {
   type NanfengSnapshot,
 } from '../useNanfengMatch'
 import { wsSnapshotToNanfeng, type WsSnapshotPayload } from './wsSnapshot'
+import { fromCode } from '../tileCodec'
+import { tileAudioFile } from '../../core/rules/tiles'
 
 export interface NanfengWsOptions {
   /** 本局座位名（首帧之前顶着用；收到快照后会被后端数据覆盖）。 */
@@ -55,6 +57,45 @@ function isSnapshotFrame(raw: unknown): raw is WsSnapshotPayload & { kind: strin
   return typeof raw === 'object' && raw !== null
     && (raw as { kind?: unknown }).kind === 'state_snapshot'
     && typeof (raw as { seq?: unknown }).seq === 'number'
+}
+
+/**
+ * `?debug=1`：把鸣牌窗口/待决动作打到控制台。
+ *
+ * 排查"该弹碰/胡没弹"时，**第一步要分清是服务端没给窗口，还是前端没渲染**：
+ * 客户端只能看到 `claim.pending` 里有没有自己的座位 —— 这句话就能定案。
+ */
+const DEBUG_PENDING = typeof window !== 'undefined'
+  && new URLSearchParams(window.location.search).get('debug') === '1'
+
+/**
+ * 最近 60 帧的关键字段（滚动覆盖，**无条件记录**）。
+ *
+ * 为什么不是只在 `?debug=1` 下记：这类"该弹没弹"的毛病一闪而过、极难复刻 —— 等发现不对劲时，
+ * 那一帧早被后面的快照盖掉了。所以常态留一个环形缓冲，出问题时在控制台敲
+ *
+ *     copy(JSON.stringify(nfLog()))
+ *
+ * 就能把最近 60 帧（含每帧的 `claim`）整段拷出来发人。
+ */
+const FRAME_LOG_LIMIT = 60
+interface FrameLogEntry {
+  at: number
+  seq: number
+  phase: string
+  turn: number
+  humanSeat: number
+  /** 服务端认为"谁该响应这张牌"（座位号）；没有鸣牌窗口时为 null。 */
+  claimSeats: number[] | null
+  /** `claimSeats` 里有没有我 —— false 就是"服务端没给我窗口"。 */
+  mine: boolean
+  claimOptions: string[] | null
+  /** 前端最终映射出的待决动作：`'claim' | 'turn' | null`。 */
+  pending: string | null
+}
+const frameLog: FrameLogEntry[] = []
+if (typeof window !== 'undefined') {
+  (window as Window & { nfLog?: () => FrameLogEntry[] }).nfLog = () => frameLog.slice()
 }
 
 export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
@@ -100,6 +141,24 @@ export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
   /** 轮空观战时点头像选的镜头座位：纯本地表现，不会被快照覆盖。 */
   let spectatorView: number | null = null
 
+  /**
+   * 桌面动作字（碰 / 杠 / 胡）的序号与自动清除定时器。
+   *
+   * 单机由引擎事件直接给 cue，联机只有快照 —— 之前 `tableActionEvent` 恒为 null，
+   * 于是**联机里别人碰、杠、胡都没有那张字牌飞出来的特效**（和单机手感差一大截）。
+   */
+  let cueSeq = 0
+  let cueClearTimer: ReturnType<typeof setTimeout> | null = null
+  function scheduleCueClear(): void {
+    if (cueClearTimer !== null) clearTimeout(cueClearTimer)
+    cueClearTimer = setTimeout(() => {
+      cueClearTimer = null
+      const snap = snapshot.value
+      if (snap.tableActionEvent === null) return
+      snapshot.value = { ...snap, tableActionEvent: null }
+    }, 900)
+  }
+
   function send(message: Record<string, unknown>): void {
     options.send(message)
   }
@@ -109,14 +168,25 @@ export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
    *
    * 服务端只推快照，不发明细事件，所以只能比"上一帧 vs 这一帧"：
    * 牌河变长 → 出牌；副露变多 → 碰/杠；结算出现 → 胡；自己多了一张摸牌 → 摸牌。
+   *
+   * ⚠️ 音效文件名必须**真的在 `public/audio/` 里**。`playEffect` 找不到预载模板时会退回
+   * `new Audio('audio/<name>')`，404 之后只触发一次 error 就被静默回收 —— 界面表现就是
+   * "这个动作没声音"，很容易被当成逻辑没触发（实测踩过：写了 `discard.mp3` / `draw.mp3`，
+   * 而真实文件叫 `dapai.mp3` / `deal.mp3`，于是只有 `gang.mp3` 响）。
+   * 出牌报牌沿用单机口径：播**那张牌的名字**（`tileAudioFile`，如 `5m.mp3`），不是统一音效。
    */
   function playDiff(prev: NanfengSnapshot, next: NanfengSnapshot): void {
     const count = <T,>(list: readonly T[]): number => list.length
     const discards = (snap: NanfengSnapshot): number => snap.discards.reduce((sum, pile) => sum + count(pile), 0)
     const melds = (snap: NanfengSnapshot): number => snap.seats.reduce((sum, seat) => sum + count(seat.melds), 0)
 
-    if (prev.status === 'playing' && next.status === 'round-over' && next.settle !== null) {
-      sound('hu.mp3')
+    if (prev.status === 'playing' && next.status === 'round-over') {
+      // 荒庄的 `settle.detail` 是空的（见 apply.test「荒庄也落进状态，且 detail 为空」）→ 不放胡牌音。
+      // 胡牌按单机口径：全是自摸才 zimo，其余（含一炮多响里有点炮）放 hu。
+      // 注意**不能**用 `next.outcome` 判断 —— WS 投影里 `outcome` 恒为 null（见 wsSnapshot.ts）。
+      const lines = next.settle?.detail ?? []
+      if (lines.length === 0) return
+      sound(lines.every((line) => line.zimo) ? 'zimo.mp3' : 'hu.mp3')
       return
     }
     if (melds(next) > melds(prev)) {
@@ -125,10 +195,11 @@ export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
       return
     }
     if (discards(next) > discards(prev)) {
-      sound('discard.mp3')
+      const tile = next.lastDiscard === null ? null : tileAudioFile(fromCode(next.lastDiscard.tile))
+      sound(tile ?? 'dapai.mp3')
       return
     }
-    if (prev.own.drawn === null && next.own.drawn !== null) sound('draw.mp3')
+    if (prev.own.drawn === null && next.own.drawn !== null) sound('deal.mp3')
   }
 
   function receive(raw: unknown): void {
@@ -180,7 +251,57 @@ export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
       next.dealtCount = revealed
       next.opening = { stage: 'deal', dice: next.dice, thrower: next.dealer, dealer: next.dealer }
     }
+    // —— 动作字：单机由引擎事件驱动，联机靠差分补（见 scheduleCueClear 的说明）——
+    if (previous.status === 'playing' && next.status === 'round-over') {
+      const winner = next.settle?.detail[0]
+      if (winner !== undefined) {
+        next.tableActionEvent = {
+          id: ++cueSeq,
+          type: winner.zimo ? 'self-draw' : 'discard-win',
+          actorIndex: winner.seat,
+          sourceIndex: next.lastDiscard === null ? null : next.lastDiscard.seat,
+          tile: next.lastDiscard === null ? 'm1' : fromCode(next.lastDiscard.tile),
+          meldIndex: 0,
+        }
+        scheduleCueClear()
+      }
+    } else {
+      const seatIndex = next.seats.findIndex((seat, index) =>
+        seat.melds.length > (previous.seats[index]?.melds.length ?? 0))
+      const seat = seatIndex >= 0 ? next.seats[seatIndex] : undefined
+      const meld = seat?.melds[seat.melds.length - 1]
+      if (seat !== undefined && meld !== undefined) {
+        const type = meld.kind === 'PENG' ? 'peng'
+          : meld.kind === 'AN_GANG' ? 'concealed-gang'
+            : meld.kind === 'BU_GANG' ? 'added-gang' : 'discard-gang'
+        next.tableActionEvent = {
+          id: ++cueSeq,
+          type,
+          actorIndex: seatIndex,
+          sourceIndex: null,
+          tile: fromCode(meld.tile),
+          meldIndex: 0,
+        }
+        scheduleCueClear()
+      }
+    }
     snapshot.value = next
+    const entry: FrameLogEntry = {
+      at: Date.now(),
+      seq: raw.seq,
+      phase: raw.phase,
+      turn: raw.turn,
+      humanSeat: next.humanSeat,
+      claimSeats: raw.claim === null ? null : [...raw.claim.pending],
+      mine: raw.claim !== null && next.humanSeat >= 0 && raw.claim.pending.includes(next.humanSeat),
+      claimOptions: raw.claim === null ? null : raw.claim.options.map((option) => option.type),
+      pending: next.pending?.kind ?? null,
+    }
+    frameLog.push(entry)
+    if (frameLog.length > FRAME_LOG_LIMIT) frameLog.shift()
+    if (DEBUG_PENDING && (entry.claimSeats !== null || entry.pending !== null)) {
+      console.debug('[nanfeng] pending', entry)
+    }
     if (revealed === null) playDiff(previous, next)
   }
 
@@ -212,11 +333,15 @@ export function useNanfengWsGame(options: NanfengWsOptions): NanfengWsGame {
     },
     setViewSeat(seat: number) {
       const snap = snapshot.value
-      // 在桌上时锁死自己座位；轮空时只切镜头（服务端本来就没给暗牌）。
+      // 在桌上时锁死自己座位；轮空（买码）时只切镜头。
       if (snap.humanSeat >= 0) return
       if (!Number.isInteger(seat) || seat < 0 || seat >= 4) return
       spectatorView = seat
       snapshot.value = { ...snap, viewSeat: seat }
+      // **告诉服务端你要看谁**：轮空者的快照里 `hand` 是 null（服务端不给暗牌），
+      // 想看到被看那家的手牌只能由服务端按 `{kind:'view',seat}` 下发。
+      // 不发这条消息的话，本地只能转镜头、看不到任何手牌。
+      send({ kind: 'view', seat })
     },
     applyRemote() {
       return { ok: false, error: 'WS 模式由服务端权威，客户端不能替别人落子' }

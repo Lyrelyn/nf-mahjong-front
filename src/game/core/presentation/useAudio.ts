@@ -213,6 +213,12 @@ export function useAudio() {
   function playEffect(name: string, volume = 1, onFinish?: () => void): EffectAudio | null {
     if (!soundOn.value || !effectsOn.value || !name) return null
     const template = effectTemplates.get(name)
+    if (template === undefined && import.meta.env.DEV) {
+      // 预载清单（EFFECT_AUDIO_FILES）里没有这个名字。常见原因是**文件名拼错**：
+      // 走网络地址回退时 404 只触发一次 error 就被静默回收，界面表现是"这个动作没声音"，
+      // 而且控制台一声不吭 —— 实测踩过 `discard.mp3` / `draw.mp3`（真实文件是 dapai / deal）。
+      console.warn(`[audio] 音效未在预载清单里：${name} —— 确认 public/audio/ 下存在该文件`)
+    }
     const audio = (template
       ? template.cloneNode(true)
       : new Audio(`${AUDIO_BASE}${name}`)) as EffectAudio

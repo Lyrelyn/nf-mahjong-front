@@ -13,6 +13,7 @@
 // 属于纯净层（不放 UI/时钟/随机），可单测。
 import type { Meld } from '../melds'
 import type { Phase } from '../state/phase'
+import type { RoundOutcome } from '../state/gameState'
 import type { Tile } from '../tiles'
 import type { ActionOption } from '../action/options'
 import type {
@@ -70,6 +71,18 @@ export interface WsSnapshotPayload {
     maDetail: { tile: number; seat: number; delta: number }[]
   } | null
   viewer: { kind: 'player' | 'spectator'; seat: number | null }
+  /**
+   * 局间等待：结算后服务端挂起，全员 ready 才开下一局（60 秒兜底）。
+   * `seq` 已改成房间级，这类"没有动作的广播"才不会被客户端的 `seq <= last` 丢掉。
+   */
+  interlude?: {
+    pending: boolean
+    dealer: number
+    readySlots: number[]
+    waitingSlots: number[]
+    timeoutSeconds: number
+    secondsLeft: number
+  } | null
   hand: { concealed: number[]; drawnTile: number | null; melds: WsSnapshotPayload['melds'][number]; justPeng?: boolean } | null
   options: WsOption[]
 }
@@ -107,6 +120,33 @@ function maOf(payload: WsSnapshotPayload, humanSeat: number): MaSnapshot {
 }
 
 /**
+ * 从 `lastSettle` 反推"谁胡了"。
+ *
+ * 后端只下发结算**账目**（`deltas` + `detail`），不下发 `RoundOutcome`；而牌桌的结算面板
+ * 和标题全看 `snapshot.outcome`，缺了它标题就退化成"本局结束" —— 于是"看不出谁胡的"。
+ *
+ * 反推规则（都从引擎既有约定来）：
+ *   - `detail` 为空 → 荒庄（引擎把荒庄的 detail 也置空，见 apply.test）；
+ *   - `detail` 的每一行就是一位赢家（`seat` / `zimo`）；
+ *   - 点炮时的放炮者 = **唯一一个"不是赢家、又扣了分"的座位**（南丰点炮只由放炮者付，
+ *     另外两家是 0；买码的收付不在 `deltas` 里，走 `maDelta`）。
+ */
+function outcomeOf(settle: SettleSnapshot): RoundOutcome {
+  const lines = settle.detail ?? []
+  if (lines.length === 0) return { kind: 'HUANG_ZHUANG' }
+  const winners = lines.map((line) => ({ seat: line.seat, zimo: line.zimo }))
+  let loserSeat: number | null = null
+  if (winners.some((winner) => !winner.zimo)) {
+    const winnerSeats = new Set(winners.map((winner) => winner.seat))
+    const payers = settle.deltas
+      .map((delta, seat) => ({ seat, delta }))
+      .filter((item) => !winnerSeats.has(item.seat) && item.delta < 0)
+    loserSeat = payers.length === 1 ? payers[0]!.seat : null
+  }
+  return { kind: 'HU', winners, loserSeat }
+}
+
+/**
  * 把后端快照翻成牌桌要的形状。
  *
  * `humanSeat` = 这一局我坐哪把椅子（观战为 -1）；`viewSeat` 在观战时由调用方改
@@ -131,7 +171,16 @@ export function wsSnapshotToNanfeng(
     phase: payload.phase as Phase,
     turn: payload.turn,
     status: roundOver ? 'round-over' : 'playing',
+    matchFinished: payload.matchFinished === true,
+    interlude: payload.interlude === null || payload.interlude === undefined ? null : {
+      pending: payload.interlude.pending === true,
+      secondsLeft: payload.interlude.secondsLeft ?? 0,
+      waitingSeats: [...(payload.interlude.waitingSlots ?? [])],
+      readySeats: [...(payload.interlude.readySlots ?? [])],
+    },
     scores: payload.scores,
+    // 后端给了 `roundGangScore`（每座本局杠分合计），单机从引擎状态拿同一个东西。
+    roundGangScore: payload.roundGangScore ?? [0, 0, 0, 0],
     seatNames: [0, 1, 2, 3].map((seat) => seatName(payload, seat)),
     seats: payload.handSizes.map((count, seat) => ({
       count,
@@ -147,7 +196,7 @@ export function wsSnapshotToNanfeng(
       ? null
       : { seat: payload.lastDiscard.seat, tile: payload.lastDiscard.tile as Tile },
     pending: pendingOf(payload, humanSeat),
-    outcome: null,
+    outcome: payload.lastSettle === null ? null : outcomeOf(payload.lastSettle),
     settle: payload.lastSettle === null ? null : (payload.lastSettle as SettleSnapshot),
     ma: maOf(payload, humanSeat),
     viewSeat,
